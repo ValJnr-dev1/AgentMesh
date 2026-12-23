@@ -32,6 +32,37 @@ export type SettlementResult = {
   amountXlm: string;
 };
 
+/**
+ * Returns the versioned audit namespace for a task identifier.
+ *
+ * Format: `audit.v1.<hex8>` where `hex8` is the first 8 hex characters of the
+ * SHA-256 digest of the raw task ID.  This is collision-resistant regardless of
+ * how the human-readable portion is formatted: "TASK-001" and "task--001" map
+ * to different digests and therefore different namespaces.
+ *
+ * Key length: "audit.v1." (9) + 8 = 17 bytes as a base key, plus the longest
+ * suffix ".sha256" (7) = 24 bytes total — well within Stellar's 64-byte limit.
+ *
+ * Memo text: "agentmesh:" (10) + 8 = 18 bytes — well within the 28-byte limit.
+ */
+export function taskAuditNamespace(taskId: string): string {
+  const hex8 = createHash("sha256").update(taskId).digest("hex").slice(0, 8);
+  return `audit.v1.${hex8}`;
+}
+
+/**
+ * Retained for reading legacy receipts written before the v1 namespace scheme.
+ *
+ * Legacy keys used the first 12 alphanumeric characters of the lowercased task
+ * ID: `audit.<sanitized>`.  New writes never use this function; it is only
+ * consulted when looking up existing account data that may pre-date the fix.
+ *
+ * @deprecated Use `taskAuditNamespace` for all new writes.
+ */
+export function sanitizeTaskId(taskId: string): string {
+  return taskId.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 12) || "task";
+}
+
 export class StellarTestnetClient {
   private readonly server: Horizon.Server;
   private readonly signer: Keypair;
@@ -55,7 +86,7 @@ export class StellarTestnetClient {
 
     const source = await this.server.loadAccount(this.publicKey);
     const baseFee = await this.server.fetchBaseFee();
-    const auditKey = `audit.${sanitizeTaskId(request.taskId)}`;
+    const auditKey = taskAuditNamespace(request.taskId);
     const auditPayload = JSON.stringify({
       taskId: request.taskId,
       participants: request.participants,
@@ -68,6 +99,9 @@ export class StellarTestnetClient {
     const participantDigest = createHash("sha256")
       .update(request.participants.join(","))
       .digest("hex");
+
+    // Memo: "agentmesh:" (10) + 8 hex chars = 18 bytes, within the 28-byte limit.
+    const memoText = `agentmesh:${auditKey.slice("audit.v1.".length)}`;
 
     const transaction = new TransactionBuilder(source, {
       fee: String(baseFee),
@@ -93,7 +127,7 @@ export class StellarTestnetClient {
           value: participantDigest,
         })
       )
-      .addMemo(Memo.text(`agentmesh:${sanitizeTaskId(request.taskId)}`.slice(0, 28)))
+      .addMemo(Memo.text(memoText))
       .setTimeout(60)
       .build();
 
@@ -114,8 +148,44 @@ export class StellarTestnetClient {
       amountXlm: request.amountXlm,
     };
   }
-}
 
-export function sanitizeTaskId(taskId: string): string {
-  return taskId.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 12) || "task";
+  /**
+   * Looks up audit data for a task from Stellar account data.
+   *
+   * Checks the v1 namespace first.  If no v1 entry is found, falls back to the
+   * legacy sanitized key so that receipts written before the fix remain readable.
+   * Unrelated account data entries are left untouched in both cases.
+   */
+  async lookupAuditReceipt(
+    accountId: string,
+    taskId: string,
+  ): Promise<{ namespace: string; legacy: boolean; data: Record<string, string> } | null> {
+    const account = await this.server.loadAccount(accountId);
+    const raw = account.data_attr as Record<string, string>;
+    const decode = (v: string) => Buffer.from(v, "base64").toString("utf8");
+
+    // Try v1 namespace first.
+    const v1Prefix = taskAuditNamespace(taskId);
+    const v1Entries = Object.entries(raw).filter(([k]) => k.startsWith(`${v1Prefix}.`));
+    if (v1Entries.length > 0) {
+      return {
+        namespace: v1Prefix,
+        legacy: false,
+        data: Object.fromEntries(v1Entries.map(([k, v]) => [k, decode(v)])),
+      };
+    }
+
+    // Fall back to the legacy sanitized namespace.
+    const legacyPrefix = `audit.${sanitizeTaskId(taskId)}`;
+    const legacyEntries = Object.entries(raw).filter(([k]) => k.startsWith(`${legacyPrefix}.`));
+    if (legacyEntries.length > 0) {
+      return {
+        namespace: legacyPrefix,
+        legacy: true,
+        data: Object.fromEntries(legacyEntries.map(([k, v]) => [k, decode(v)])),
+      };
+    }
+
+    return null;
+  }
 }
