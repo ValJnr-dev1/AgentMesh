@@ -18,3 +18,12 @@ export function configuredAgentAccounts(): string[] {
     .map((account) => account.trim())
     .filter(Boolean);
 }
+
+/**
+ * Public executor G-address used by the read-only audit browser. The secret is
+ * never read here; when it is unset, the browser reports a configuration state.
+ */
+export function configuredExecutorAccount(): string | null {
+  const account = process.env.STELLAR_EXECUTOR_ACCOUNT?.trim();
+  return account || null;
+}

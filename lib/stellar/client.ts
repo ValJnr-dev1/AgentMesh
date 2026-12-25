@@ -6,10 +6,19 @@ import {
   Memo,
   Networks,
   Operation,
-  StrKey,
   TransactionBuilder,
 } from "@stellar/stellar-sdk";
+import { auditEntryNames, sanitizeTaskId, taskAuditNamespace } from "./audit";
 import { STELLAR_TESTNET } from "./config";
+import {
+  createHorizonServer,
+  PreflightError,
+  preflightSettlement,
+} from "./preflight";
+
+export { sanitizeTaskId, taskAuditNamespace };
+
+import { withAccountLock, withDeadline } from "./account-lock";
 
 export type SettlementRequest = {
   taskId: string;
@@ -19,6 +28,8 @@ export type SettlementRequest = {
   riskScore?: number;
   riskDecision: "approved" | "rejected";
   outcome: string;
+  shouldSubmit?: () => boolean;
+  onSubmissionStarted?: (txHash: string) => void;
 };
 
 export type SettlementResult = {
@@ -32,47 +43,30 @@ export type SettlementResult = {
   amountXlm: string;
 };
 
-/**
- * Returns the versioned audit namespace for a task identifier.
- *
- * Format: `audit.v1.<hex8>` where `hex8` is the first 8 hex characters of the
- * SHA-256 digest of the raw task ID.  This is collision-resistant regardless of
- * how the human-readable portion is formatted: "TASK-001" and "task--001" map
- * to different digests and therefore different namespaces.
- *
- * Key length: "audit.v1." (9) + 8 = 17 bytes as a base key, plus the longest
- * suffix ".sha256" (7) = 24 bytes total — well within Stellar's 64-byte limit.
- *
- * Memo text: "agentmesh:" (10) + 8 = 18 bytes — well within the 28-byte limit.
- */
-export function taskAuditNamespace(taskId: string): string {
-  const hex8 = createHash("sha256").update(taskId).digest("hex").slice(0, 8);
-  return `audit.v1.${hex8}`;
-}
+/** The Horizon calls a settlement makes. */
+export type SettlementServer = Horizon.Server;
 
-/**
- * Retained for reading legacy receipts written before the v1 namespace scheme.
- *
- * Legacy keys used the first 12 alphanumeric characters of the lowercased task
- * ID: `audit.<sanitized>`.  New writes never use this function; it is only
- * consulted when looking up existing account data that may pre-date the fix.
- *
- * @deprecated Use `taskAuditNamespace` for all new writes.
- */
-export function sanitizeTaskId(taskId: string): string {
-  return taskId.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 12) || "task";
-}
+/** A transaction is invalid after this long, so an unanswered one can no longer apply. */
+const TRANSACTION_TIMEOUT_SECONDS = 60;
+/** Longest one Horizon call may hold the account queue. */
+export const HORIZON_DEADLINE_MS = 90_000;
 
 export class StellarTestnetClient {
-  private readonly server: Horizon.Server;
+  private readonly server: SettlementServer;
+  private readonly deadlineMs: number;
   private readonly signer: Keypair;
 
-  constructor(secret: string, horizonUrl = STELLAR_TESTNET.horizonUrl) {
+  constructor(
+    secret: string,
+    horizonUrl: string | Horizon.Server = STELLAR_TESTNET.horizonUrl,
+    { server, deadlineMs = HORIZON_DEADLINE_MS }: { server?: SettlementServer; deadlineMs?: number } = {}
+  ) {
     if (!secret) {
       throw new Error("STELLAR_EXECUTOR_SECRET is required for testnet execution");
     }
     this.signer = Keypair.fromSecret(secret);
-    this.server = new Horizon.Server(horizonUrl);
+    this.server = server ?? (typeof horizonUrl === "string" ? createHorizonServer(horizonUrl) : horizonUrl);
+    this.deadlineMs = deadlineMs;
   }
 
   get publicKey(): string {
@@ -80,13 +74,26 @@ export class StellarTestnetClient {
   }
 
   async settleAndRecordAudit(request: SettlementRequest): Promise<SettlementResult> {
-    if (!StrKey.isValidEd25519PublicKey(request.destination)) {
-      throw new Error("STELLAR_EXECUTION_DESTINATION must be a valid G... account");
+    // Held from reading the sequence until Horizon answers, so two tasks never
+    // build on the same sequence number. Other source accounts do not wait.
+    return withAccountLock(this.publicKey, () => this.submitSettlement(request));
+  }
+
+  private async submitSettlement(request: SettlementRequest): Promise<SettlementResult> {
+    const { report, sourceAccount } = await preflightSettlement(this.server, {
+      source: this.publicKey,
+      destination: request.destination,
+      amountXlm: request.amountXlm,
+      taskId: request.taskId,
+    });
+    if (!report.ok || !report.estimate || !sourceAccount) {
+      throw new PreflightError(report);
     }
 
-    const source = await this.server.loadAccount(this.publicKey);
-    const baseFee = await this.server.fetchBaseFee();
-    const auditKey = taskAuditNamespace(request.taskId);
+    const { auditKey, ...entryNames } = auditEntryNames(request.taskId);
+    if (Object.values(entryNames).some((name) => Object.hasOwn(sourceAccount.data_attr, name))) {
+      throw new Error("Audit entries already exist for this task. Check the previous transaction before retrying.");
+    }
     const auditPayload = JSON.stringify({
       taskId: request.taskId,
       participants: request.participants,
@@ -100,11 +107,8 @@ export class StellarTestnetClient {
       .update(request.participants.join(","))
       .digest("hex");
 
-    // Memo: "agentmesh:" (10) + 8 hex chars = 18 bytes, within the 28-byte limit.
-    const memoText = `agentmesh:${auditKey.slice("audit.v1.".length)}`;
-
-    const transaction = new TransactionBuilder(source, {
-      fee: String(baseFee),
+    const transaction = new TransactionBuilder(sourceAccount, {
+      fee: String(report.estimate.baseFee),
       networkPassphrase: Networks.TESTNET,
     })
       .addOperation(
@@ -114,25 +118,36 @@ export class StellarTestnetClient {
           amount: request.amountXlm,
         })
       )
-      .addOperation(Operation.manageData({ name: `${auditKey}.sha256`, value: auditDigest }))
+      .addOperation(Operation.manageData({ name: entryNames.digest, value: auditDigest }))
       .addOperation(
         Operation.manageData({
-          name: `${auditKey}.risk`,
+          name: entryNames.risk,
           value: `${request.riskDecision}:${request.riskScore ?? "n/a"}`,
         })
       )
       .addOperation(
         Operation.manageData({
-          name: `${auditKey}.agents`,
+          name: entryNames.agents,
           value: participantDigest,
         })
       )
-      .addMemo(Memo.text(memoText))
-      .setTimeout(60)
+      .addMemo(Memo.text(`agentmesh:${sanitizeTaskId(request.taskId)}`.slice(0, 28)))
+      .setTimeout(TRANSACTION_TIMEOUT_SECONDS)
       .build();
 
     transaction.sign(this.signer);
-    const result = await this.server.submitTransaction(transaction);
+    if (request.shouldSubmit && !request.shouldSubmit()) {
+      throw new Error("Stellar submission cancelled before submission");
+    }
+    const txHash = Buffer.from(transaction.hash()).toString("hex");
+    request.onSubmissionStarted?.(txHash);
+    // Submitted once. If the answer is lost the outcome is unknown, so it is
+    // reported with its hash and never sent again from here.
+    const result = await withDeadline(
+      this.server.submitTransaction(transaction),
+      this.deadlineMs,
+      `submitting transaction ${Buffer.from(transaction.hash()).toString("hex")}; check it before retrying`
+    );
     if (!result.successful) {
       throw new Error(`Stellar transaction ${result.hash} was not successful`);
     }

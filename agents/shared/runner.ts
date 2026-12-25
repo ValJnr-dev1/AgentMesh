@@ -11,7 +11,14 @@
  * this class, registers its skills, and calls `start()`.
  */
 import { createServer, IncomingMessage, ServerResponse } from "http";
-import type { CoordinationEvent } from "@/lib/types";
+import type { AgentRole, CoordinationEvent } from "@/lib/types";
+import {
+  getSkillDefinition,
+  SKILL_NAMES,
+  SkillRegistrationError,
+  type SkillName,
+  type SkillRejectionReason,
+} from "../../lib/skills/catalogue";
 
 export type SkillHandler = (
   params: Record<string, unknown>,
@@ -25,11 +32,30 @@ export class AgentRunner {
   constructor(
     protected readonly agentName: string,
     protected readonly axlPort: number,
-    protected readonly a2aPort: number
+    protected readonly a2aPort: number,
+    protected readonly role?: AgentRole
   ) {}
 
-  /** Register an A2A skill handler */
-  skill(name: string, handler: SkillHandler): this {
+  /** Register an A2A skill handler after validating it against the catalogue */
+  skill(name: SkillName, handler: SkillHandler): this {
+    const definition = getSkillDefinition(name);
+    if (!definition) {
+      throw new SkillRegistrationError(
+        "unknown_skill",
+        name,
+        [`skill:${name}`],
+        `Unknown skill: ${name}`
+      );
+    }
+    if (this.role && definition.role !== this.role) {
+      const missing = [`role:${definition.role}`];
+      throw new SkillRegistrationError(
+        "role_mismatch",
+        name,
+        missing,
+        `Skill ${name} requires role ${definition.role}, not ${this.role}`
+      );
+    }
     this.skills.set(name, handler);
     return this;
   }
@@ -123,15 +149,62 @@ export class AgentRunner {
     const fromPeerId =
       (req.headers["x-from-peer-id"] as string | undefined) ?? undefined;
 
+    const definition = getSkillDefinition(skill);
     const handler = this.skills.get(skill);
-    if (!handler) {
-      console.warn(`[${this.agentName}] Unknown skill: ${skill}`);
+    if (!definition || !handler) {
+      const reason: SkillRejectionReason = !definition
+        ? "unknown_skill"
+        : this.role && definition.role !== this.role
+          ? "role_mismatch"
+          : "missing_capabilities";
+      const missingCapabilities = !definition
+        ? [`skill:${skill}`]
+        : reason === "role_mismatch"
+          ? [`role:${definition.role}`]
+          : [`skill:${skill}`];
+      const message = definition
+        ? `Skill not registered: ${skill}`
+        : `Unknown skill: ${skill}`;
+      console.warn(`[${this.agentName}] ${message}`);
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
           jsonrpc: "2.0",
           id: parsed.id,
-          error: { code: -32601, message: `Unknown skill: ${skill}` },
+          error: {
+            code: -32601,
+            message,
+            data: {
+              reason,
+              skill,
+              missingCapabilities,
+              knownSkills: SKILL_NAMES,
+            },
+          },
+        })
+      );
+      return;
+    }
+
+    const validated = definition.input.safeParse(skillParams);
+    if (!validated.success) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: parsed.id,
+          error: {
+            code: -32602,
+            message: `Invalid params for skill: ${skill}`,
+            data: {
+              reason: "invalid_input",
+              skill,
+              issues: validated.error.issues.map((issue) => ({
+                path: issue.path.join("."),
+                message: issue.message,
+              })),
+            },
+          },
         })
       );
       return;

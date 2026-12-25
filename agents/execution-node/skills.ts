@@ -1,6 +1,7 @@
 import { StellarTestnetClient } from "@/lib/stellar/client";
 import { appendEvent, updateTaskFromEvent } from "@/lib/store/tasks";
 import bus from "@/lib/events/bus";
+import { meetsRiskThreshold } from "@/lib/risk/policy";
 import { nanoid } from "nanoid";
 import type { CoordinationEvent } from "@/lib/types";
 
@@ -19,6 +20,9 @@ function emit(event: Omit<CoordinationEvent, "id" | "timestamp">): void {
 
 export async function executeIntent(params: Record<string, unknown>): Promise<void> {
   const taskId = String(params.task_id ?? "unknown");
+  if (params.approved !== true || !meetsRiskThreshold(params.risk_score)) {
+    throw new Error("Settlement refused: no approved risk evaluation");
+  }
   const participants = ["research-alpha", "risk-sentinel", AGENT_NAME];
   const client = new StellarTestnetClient(
     process.env.STELLAR_EXECUTOR_SECRET ?? "",
@@ -62,6 +66,11 @@ export async function executeIntent(params: Record<string, unknown>): Promise<vo
       txHash: result.txHash,
       ledger: result.ledger,
       feeCharged: result.feeCharged,
+      auditKey: result.auditKey,
+      sourceAccount: result.sourceAccount,
+      destinationAccount: result.destinationAccount,
+      amountXlm: result.amountXlm,
+      participants,
       status: "succeeded",
       logs: [
         `source ${result.sourceAccount}`,

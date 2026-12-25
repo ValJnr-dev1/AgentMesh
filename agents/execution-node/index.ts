@@ -4,12 +4,13 @@ import { AgentRunner } from "@/agents/shared/runner";
 import { isAuthorizedEvaluator } from "@/agents/shared/auth-stellar";
 import { StellarTestnetClient } from "@/lib/stellar/client";
 import { env } from "@/agents/shared/env";
+import { meetsRiskThreshold } from "@/lib/risk/policy";
 
 const AGENT_NAME = "execution-node";
 const AXL_PORT = 9005;
 const A2A_PORT = 8005;
 
-const runner = new AgentRunner(AGENT_NAME, AXL_PORT, A2A_PORT);
+const runner = new AgentRunner(AGENT_NAME, AXL_PORT, A2A_PORT, "executor");
 
 runner.skill("execute_intent", async (params, fromPeerId) => {
   const taskId = String(params.task_id ?? "unknown");
@@ -34,7 +35,14 @@ runner.skill("execute_intent", async (params, fromPeerId) => {
     payloadPreview: "Stellar registry role check PASSED: evaluator",
   });
 
-  if (!params.approved) {
+  if (params.approved !== true || !meetsRiskThreshold(params.risk_score)) {
+    await runner["emit"]({
+      taskId,
+      type: "execution.failed",
+      fromAgent: AGENT_NAME,
+      layer: "stellar",
+      payloadPreview: "Settlement refused: no approved risk evaluation",
+    });
     return { status: "skipped", reason: "risk rejected" };
   }
 
@@ -80,6 +88,11 @@ async function runSettlement(taskId: string, params: Record<string, unknown>) {
         txHash: result.txHash,
         ledger: result.ledger,
         feeCharged: result.feeCharged,
+        auditKey: result.auditKey,
+        sourceAccount: result.sourceAccount,
+        destinationAccount: result.destinationAccount,
+        amountXlm: result.amountXlm,
+        participants: ["research-alpha", "risk-sentinel", AGENT_NAME],
         status: "succeeded",
         logs: [
           `payment ${result.amountXlm} XLM`,

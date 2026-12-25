@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { Keypair } from "@stellar/stellar-sdk";
 import test from "node:test";
 import { sanitizeTaskId, StellarTestnetClient, taskAuditNamespace } from "./client";
 
@@ -19,14 +20,14 @@ test("taskAuditNamespace: same id always returns the same namespace (determinist
   assert.equal(taskAuditNamespace("TASK-001"), taskAuditNamespace("TASK-001"));
 });
 
-test("taskAuditNamespace: format is audit.v1.<8 lowercase hex chars>", () => {
+test("taskAuditNamespace: format is audit.v1.<32 lowercase hex chars>", () => {
   const ns = taskAuditNamespace("hello");
-  assert.match(ns, /^audit\.v1\.[0-9a-f]{8}$/);
+  assert.match(ns, /^audit\.v1\.[0-9a-f]{32}$/);
 });
 
-test("taskAuditNamespace: hex segment matches first 8 chars of sha256(taskId)", () => {
+test("taskAuditNamespace: hex segment matches first 32 chars of sha256(taskId)", () => {
   const taskId = "hello";
-  const expected = createHash("sha256").update(taskId).digest("hex").slice(0, 8);
+  const expected = createHash("sha256").update(taskId).digest("hex").slice(0, 32);
   assert.equal(taskAuditNamespace(taskId), `audit.v1.${expected}`);
 });
 
@@ -37,12 +38,12 @@ test("taskAuditNamespace: case variants map to different namespaces", () => {
 
 test("taskAuditNamespace: punctuation-only id produces a valid namespace", () => {
   const ns = taskAuditNamespace("---___!!!");
-  assert.match(ns, /^audit\.v1\.[0-9a-f]{8}$/);
+  assert.match(ns, /^audit\.v1\.[0-9a-f]{32}$/);
 });
 
 test("taskAuditNamespace: non-ASCII id produces a valid namespace", () => {
   const ns = taskAuditNamespace("tâche-évaluation-01");
-  assert.match(ns, /^audit\.v1\.[0-9a-f]{8}$/);
+  assert.match(ns, /^audit\.v1\.[0-9a-f]{32}$/);
   // Must differ from a sanitized ASCII variant.
   assert.notEqual(ns, taskAuditNamespace("tacheevaluation01"));
 });
@@ -65,10 +66,8 @@ test("taskAuditNamespace: resulting key with longest suffix fits in 64 bytes", (
 });
 
 test("taskAuditNamespace: memo text fits in 28 bytes", () => {
-  // memo = "agentmesh:" + 8 hex chars = 18 bytes
-  const ns = taskAuditNamespace("any-task");
-  const hex8 = ns.slice("audit.v1.".length);
-  const memo = `agentmesh:${hex8}`;
+  // Keep the short memo compatible with earlier receipts.
+  const memo = `agentmesh:${sanitizeTaskId("an-example-task-1234567890")}`;
   assert.ok(
     Buffer.byteLength(memo, "utf8") <= 28,
     `memo "${memo}" exceeds 28 bytes: ${Buffer.byteLength(memo, "utf8")}`,
@@ -114,8 +113,7 @@ function fakeAccount(entries: Record<string, string>): Record<string, string> {
 function clientWithFakeServer(accountData: Record<string, string>): StellarTestnetClient {
   // Construct with a structurally valid but unfunded Testnet secret so the
   // constructor's StrKey check passes, then replace the server.
-  // Generated offline via Keypair.random(); never funded, never used on-chain.
-  const TEST_SECRET = "SDKIA2S6WPNX5OJKDLXNYL2WQKXFBRERNGRTQ6YIXZXCHCGS3DWGW5MN";
+  const TEST_SECRET = Keypair.random().secret();
   const client = new StellarTestnetClient(TEST_SECRET, "https://horizon-testnet.stellar.org");
 
   // Patch the private `server` field with a duck-typed fake.

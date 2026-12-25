@@ -4,6 +4,7 @@ import { motion } from "framer-motion";
 import { ArrowUpRight, CheckCircle2, Clock, Loader2, XCircle } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "@/components/ui/card";
+import { SettlementVerifier } from "@/components/settlement-verifier";
 import { cn, formatTimestamp, shorten } from "@/lib/utils";
 import { AGENT_MESH } from "@/lib/constants";
 import type { ExecutionResult, Task } from "@/lib/types";
@@ -120,6 +121,8 @@ export function ExecutionPanel({
               </Field>
             )}
           </div>
+
+          {execution.txHash && <SettlementVerifier taskId={execution.taskId} />}
 
           {execution.logs.length > 0 && (
             <div>

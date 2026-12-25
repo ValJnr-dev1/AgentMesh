@@ -12,13 +12,14 @@ import "dotenv/config";
 import { AgentRunner } from "@/agents/shared/runner";
 import { AXLClient } from "@/lib/axl/client";
 import { discoverAgents } from "@/lib/stellar/registry";
+import { selectAgentForSkill } from "@/lib/skills/dispatch";
 import { analyzeToken, gatherContext } from "./skills";
 
 const AGENT_NAME = "research-alpha";
 const AXL_PORT = 9003;
 const A2A_PORT = 8003;
 
-const runner = new AgentRunner(AGENT_NAME, AXL_PORT, A2A_PORT);
+const runner = new AgentRunner(AGENT_NAME, AXL_PORT, A2A_PORT, "researcher");
 const axl = new AXLClient(AXL_PORT);
 
 /* Shared task context passed between skills when in a multi-step pipeline */
@@ -82,8 +83,15 @@ async function forwardToRisk(
 ) {
   try {
     const agents = await discoverAgents();
-    const riskAgent = agents.find((a) => a.role === "evaluator");
-    if (!riskAgent?.axlPeerId) {
+    const selection = selectAgentForSkill(agents, "score_risk");
+    if (!selection.ok) {
+      console.warn(
+        `[research-alpha] ${selection.message} (missing: ${selection.missingCapabilities.join(", ") || "none"}) — skipping forward`
+      );
+      return;
+    }
+    const riskAgent = selection.agent;
+    if (!riskAgent.axlPeerId) {
       console.warn("[research-alpha] No risk agent found — skipping forward");
       return;
     }
